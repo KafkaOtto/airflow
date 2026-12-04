@@ -520,6 +520,30 @@ class TestEksCreateFargateProfileOperator:
             "Trigger is not a EksCreateFargateProfileTrigger"
         )
 
+    @mock.patch("time.sleep", return_value=None)
+    @mock.patch.object(EksHook, "create_fargate_profile")
+    def test_create_fargate_profile_retries_only_on_cluster_update_in_progress(
+        self, mock_create_fargate_profile, mock_sleep
+    ):
+        already_exists = ClientError(
+            error_response={
+                "Error": {
+                    "Code": "ResourceInUseException",
+                    "Message": "A Fargate Profile already exists with this name in this cluster.",
+                }
+            },
+            operation_name="CreateFargateProfile",
+        )
+        mock_create_fargate_profile.side_effect = [RESOURCE_IN_USE_ERROR, already_exists]
+        operator = EksCreateFargateProfileOperator(task_id=TASK_ID, **self.create_fargate_profile_params)
+
+        with pytest.raises(ClientError) as exc_info:
+            operator.execute({})
+
+        assert exc_info.value is already_exists
+        assert mock_create_fargate_profile.call_count == 2
+        mock_create_fargate_profile.assert_called_with(**convert_keys(self.create_fargate_profile_params))
+
     def test_template_fields(self):
         op = EksCreateFargateProfileOperator(task_id=TASK_ID, **self.create_fargate_profile_params)
 
@@ -1499,6 +1523,31 @@ class TestEksPodOperator:
         assert trigger._aws_conn_id == "aws_default"
         assert trigger.pod_name == "test-pod-abc123"
         assert trigger.pod_namespace == "default"
+
+    @pytest.mark.parametrize("operator_has_init_container_logs", [True, False])
+    @mock.patch(
+        "airflow.providers.cncf.kubernetes.operators.pod.KubernetesPodOperator.convert_config_file_to_dict"
+    )
+    def test_invoke_defer_method_tolerates_missing_init_container_logs_attribute(
+        self, mock_convert_config, operator_has_init_container_logs
+    ):
+        op = EksPodOperator(
+            task_id="run_pod",
+            pod_name="run_pod",
+            cluster_name=CLUSTER_NAME,
+            image="amazon/aws-cli:latest",
+            init_container_logs=["init-a"] if operator_has_init_container_logs else None,
+        )
+        if not operator_has_init_container_logs:
+            del op.init_container_logs
+        op.pod = mock.MagicMock()
+        op.pod.status = None
+
+        with pytest.raises(TaskDeferred) as exc:
+            op.invoke_defer_method()
+
+        expected = ["init-a"] if operator_has_init_container_logs else None
+        assert exc.value.trigger.init_container_logs == expected
 
     @mock.patch(
         "airflow.providers.cncf.kubernetes.operators.pod.KubernetesPodOperator.convert_config_file_to_dict"

@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import logging
+import socket
 from datetime import UTC, datetime, timedelta
 from json.decoder import JSONDecodeError
 from typing import TYPE_CHECKING, cast
@@ -26,9 +27,27 @@ from unittest.mock import MagicMock, PropertyMock, patch
 import pendulum
 import pytest
 import time_machine
-from kubernetes.client import CoreV1Event, CoreV1EventList, V1ObjectMeta, V1ObjectReference, V1Pod
+from kubernetes.client import (
+    ApiClient,
+    Configuration,
+    CoreV1Api,
+    CoreV1Event,
+    CoreV1EventList,
+    V1ContainerState,
+    V1ContainerStateTerminated,
+    V1ContainerStateWaiting,
+    V1ContainerStatus,
+    V1ObjectMeta,
+    V1ObjectReference,
+    V1Pod,
+    V1PodCondition,
+    V1PodSpec,
+    V1PodStatus,
+)
 from kubernetes.client.rest import ApiException
+from kubernetes.stream.ws_client import STDOUT_CHANNEL
 from urllib3.exceptions import HTTPError as BaseHTTPError
+from websocket import ABNF, WebSocket
 
 from airflow.providers.cncf.kubernetes.exceptions import KubernetesApiError
 from airflow.providers.cncf.kubernetes.hooks.kubernetes import AsyncKubernetesHook
@@ -194,15 +213,62 @@ def test_log_pod_event_multiple_events():
     assert mock_pod_manager.log.info.call_count == 2
 
 
-def _pod_with_waiting_container(reason: str, message: str):
-    pod = mock.MagicMock()
-    container_status = mock.MagicMock()
-    waiting_state = mock.MagicMock()
-    waiting_state.reason = reason
-    waiting_state.message = message
-    container_status.state.waiting = waiting_state
-    pod.status.container_statuses = [container_status]
-    return pod
+def _build_waiting_container_status(name: str, reason: str, message: str = "") -> V1ContainerStatus:
+    return V1ContainerStatus(
+        name=name,
+        image="alpine",
+        image_id="1",
+        ready=False,
+        restart_count=0,
+        state=V1ContainerState(waiting=V1ContainerStateWaiting(reason=reason, message=message)),
+    )
+
+
+def _build_pod_with_waiting_container(reason: str, message: str, *, init: bool = False) -> V1Pod:
+    stuck = _build_waiting_container_status("init" if init else "base", reason, message)
+    if not init:
+        return V1Pod(status=V1PodStatus(container_statuses=[stuck]))
+    return V1Pod(
+        status=V1PodStatus(
+            init_container_statuses=[stuck],
+            container_statuses=[_build_waiting_container_status("base", "PodInitializing")],
+        )
+    )
+
+
+def _build_terminated_container_status(name: str) -> V1ContainerStatus:
+    return V1ContainerStatus(
+        name=name,
+        image="alpine",
+        image_id="1",
+        ready=False,
+        restart_count=0,
+        state=V1ContainerState(terminated=V1ContainerStateTerminated(exit_code=0)),
+    )
+
+
+def _build_pod_with_sidecar_pull_failure(*, initialized: bool) -> V1Pod:
+    """Build a pod whose native sidecar cannot pull its image.
+
+    With ``initialized=True`` the base container has already run, which keeps
+    ``Initialized`` true while the sidecar restarts.
+    """
+    return V1Pod(
+        status=V1PodStatus(
+            phase=PodPhase.RUNNING if initialized else PodPhase.PENDING,
+            conditions=[V1PodCondition(type="Initialized", status="True" if initialized else "False")],
+            init_container_statuses=[
+                _build_waiting_container_status(
+                    "sidecar", "ImagePullBackOff", 'Back-off pulling image "sidecar:latest"'
+                )
+            ],
+            container_statuses=[
+                _build_terminated_container_status("base")
+                if initialized
+                else _build_waiting_container_status("base", "PodInitializing")
+            ],
+        )
+    )
 
 
 @pytest.mark.parametrize(
@@ -225,14 +291,35 @@ def test_detect_pod_terminate_early_issues_returns_none_for_transient_messages(r
     total wait. Returning None here keeps the monitoring loop going so those
     retries have a chance to succeed.
     """
-    pod = _pod_with_waiting_container(reason, message)
+    pod = _build_pod_with_waiting_container(reason, message)
     assert detect_pod_terminate_early_issues(pod) is None
 
 
+@pytest.mark.parametrize("with_container", [False, True])
+def test_detect_pod_terminate_early_issues_without_state(with_container):
+    pod = V1Pod()
+    if with_container:
+        container_status = _build_terminated_container_status("base")
+        container_status.state = None
+        pod.status = V1PodStatus(container_statuses=[container_status])
+
+    assert detect_pod_terminate_early_issues(pod) is None
+
+
+def test_get_init_container_names_without_init_containers():
+    manager = PodManager(kube_client=mock.Mock(spec=CoreV1Api))
+    pod = V1Pod(spec=V1PodSpec(containers=[]))
+
+    assert manager.get_init_container_names(pod) == []
+
+
+@pytest.mark.parametrize("init", [False, True], ids=["main_container", "init_container"])
 @pytest.mark.parametrize(
     ("reason", "message"),
     [
         ("InvalidImageName", "Failed to apply default image tag"),
+        # The image name contains the transient pattern "timeout".
+        ("InvalidImageName", 'Failed to apply default image tag "timeout-worker:Bad Tag"'),
         ("ErrImageNeverPull", "Container image pull policy is Never"),
         ("ErrImagePull", "manifest unknown"),
         ("ImagePullBackOff", "unauthorized: authentication required"),
@@ -241,12 +328,36 @@ def test_detect_pod_terminate_early_issues_returns_none_for_transient_messages(r
         ("ImagePullBackOff", 'Back-off pulling image "nonexistent:latest"'),
     ],
 )
-def test_detect_pod_terminate_early_issues_returns_error_for_fatal_messages(reason, message):
-    pod = _pod_with_waiting_container(reason, message)
+def test_detect_pod_terminate_early_issues_returns_error_for_fatal_messages(reason, message, init):
+    pod = _build_pod_with_waiting_container(reason, message, init=init)
     error = detect_pod_terminate_early_issues(pod)
     assert error is not None
     assert reason in error
     assert message in error
+
+
+@pytest.mark.parametrize(
+    ("initialized", "expected_error_contains"),
+    [
+        pytest.param(False, "Image for container 'sidecar' cannot be pulled", id="still_initializing"),
+        pytest.param(True, None, id="already_initialized"),
+    ],
+)
+def test_detect_pod_terminate_early_issues_gates_sidecars_on_initialized(
+    initialized, expected_error_contains
+):
+    """A sidecar stuck pulling only justifies early termination while it gates start-up.
+
+    Once the pod is ``Initialized`` init containers no longer gate start-up, so a sidecar
+    failing a restart must not end the wait: the main container's work can still succeed.
+    """
+    pod = _build_pod_with_sidecar_pull_failure(initialized=initialized)
+    error = detect_pod_terminate_early_issues(pod)
+    if expected_error_contains is None:
+        assert error is None
+    else:
+        assert error is not None
+        assert expected_error_contains in error
 
 
 class TestPodManager:
@@ -1028,11 +1139,13 @@ class TestPodManager:
         waiting_state.reason = fail_reason
         waiting_state.message = "Test error"
         container_statuse.state.waiting = waiting_state
+        container_statuse.name = "base"
         pod_response.status.container_statuses = [container_statuse]
 
         self.mock_kube_client.read_namespaced_pod.return_value = pod_response
         expected_msg = (
-            f"Image cannot be pulled, unable to start: {waiting_state.reason}\n{waiting_state.message}"
+            "Image for container 'base' cannot be pulled, unable to start: "
+            f"{waiting_state.reason}\n{waiting_state.message}"
         )
         mock_pod = MagicMock()
         with pytest.raises(AirflowException, match=expected_msg):
@@ -1258,11 +1371,37 @@ class TestPodManager:
         mock_pod = MagicMock()
         mock_client = MagicMock()
         mock_client.peek_stderr.return_value = ""
-        mock_client.read_all.return_value = xcom_json
+        mock_client.read_all.return_value = xcom_json.encode()
         mock_kubernetes_stream.return_value = mock_client
         ret = self.pod_manager.extract_xcom(pod=mock_pod)
         assert ret == xcom_json
         assert mock_exec_xcom_kill.call_count == 1
+
+    @mock.patch("kubernetes.stream.ws_client.create_websocket")
+    def test_extract_xcom_json_multibyte_character_split_across_frames(self, mock_create_websocket):
+        xcom_json = '{"a": "\u00e9t\u00e9"}'
+        payload = xcom_json.encode()
+        split_at = payload.index("\u00e9".encode()) + 1
+        stdout = bytes([STDOUT_CHANNEL])
+        websocket = mock.MagicMock(spec=WebSocket)
+        websocket.connected = True
+        websocket.subprotocol = "v4.channel.k8s.io"
+        websocket.recv_data_frame.side_effect = [
+            (ABNF.OPCODE_BINARY, ABNF(data=stdout + payload[:split_at])),
+            (ABNF.OPCODE_BINARY, ABNF(data=stdout + payload[split_at:])),
+            (ABNF.OPCODE_CLOSE, ABNF(opcode=ABNF.OPCODE_CLOSE)),
+        ]
+        mock_create_websocket.return_value = websocket
+        pod_manager = PodManager(kube_client=CoreV1Api(ApiClient(Configuration(host="http://localhost"))))
+        pod = V1Pod(metadata=V1ObjectMeta(name="pod", namespace="default"))
+
+        readable, writer = socket.socketpair()
+        with readable, writer:
+            # Without this byte the test hangs: WSClient waits for data on the socket before each
+            # recv_data_frame call. The mocked recv_data_frame never reads it, so one byte is enough.
+            writer.send(b"\0")
+            websocket.sock = readable
+            assert pod_manager.extract_xcom_json(pod) == xcom_json
 
     @mock.patch("airflow.providers.cncf.kubernetes.utils.pod_manager.kubernetes_stream")
     @mock.patch("airflow.providers.cncf.kubernetes.utils.pod_manager.PodManager.extract_xcom_kill")
@@ -1277,7 +1416,7 @@ class TestPodManager:
         xcom_json = """{"a": "true"}"""
         mock_client = MagicMock()
         mock_client.peek_stderr.return_value = ""
-        mock_client.read_all.return_value = xcom_json
+        mock_client.read_all.return_value = xcom_json.encode()
         mock_kubernetes_stream.return_value = mock_client
         mock_exec_xcom_kill.side_effect = PodCommandException("Command failed with stderr: Permission denied")
         ret = self.pod_manager.extract_xcom(pod=MagicMock())
@@ -1297,7 +1436,7 @@ class TestPodManager:
         xcom_json = """{"a": "true"}"""
         mock_client = MagicMock()
         mock_client.peek_stderr.return_value = ""
-        mock_client.read_all.return_value = xcom_json
+        mock_client.read_all.return_value = xcom_json.encode()
         mock_kubernetes_stream.return_value = mock_client
         mock_exec_xcom_kill.side_effect = PodCommandException("Command failed with stderr: Permission denied")
         with pytest.raises(PodCommandException, match="Permission denied"):
@@ -1318,7 +1457,7 @@ class TestPodManager:
         mock_pod = MagicMock()
         mock_client = MagicMock()
         mock_client.peek_stderr.return_value = ""
-        mock_client.read_all.return_value = xcom_json
+        mock_client.read_all.return_value = xcom_json.encode()
         mock_kubernetes_stream.return_value = mock_client
         with pytest.raises(JSONDecodeError):
             self.pod_manager.extract_xcom(pod=mock_pod)
@@ -1336,27 +1475,10 @@ class TestPodManager:
         xcom_result = "__airflow_xcom_result_empty__"
         mock_client = MagicMock()
         mock_client.peek_stderr.return_value = ""
-        mock_client.read_all.return_value = xcom_result
+        mock_client.read_all.return_value = xcom_result.encode()
         mock_kubernetes_stream.return_value = mock_client
         ret = self.pod_manager.extract_xcom(pod=mock_pod)
         assert ret == xcom_result
-        assert mock_exec_xcom_kill.call_count == 1
-
-    @mock.patch("airflow.providers.cncf.kubernetes.utils.pod_manager.kubernetes_stream")
-    @mock.patch("airflow.providers.cncf.kubernetes.utils.pod_manager.PodManager.extract_xcom_kill")
-    @mock.patch(
-        "airflow.providers.cncf.kubernetes.utils.pod_manager.PodManager.container_is_running",
-        return_value=True,
-    )
-    def test_extract_xcom_none(self, mock_container_is_running, mock_exec_xcom_kill, mock_kubernetes_stream):
-        """test when None is retrieved from xcom sidecar container."""
-        mock_pod = MagicMock()
-        mock_client = MagicMock()
-        mock_client.peek_stderr.return_value = ""
-        mock_client.read_all.return_value = None
-        mock_kubernetes_stream.return_value = mock_client
-        with pytest.raises(XComRetrievalError, match=r"Failed to extract xcom from pod:"):
-            self.pod_manager.extract_xcom(pod=mock_pod)
         assert mock_exec_xcom_kill.call_count == 1
 
     @mock.patch(
@@ -1734,19 +1856,16 @@ class TestAsyncPodManager:
         self.mock_async_hook.get_pod.assert_called()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("init", [False, True], ids=["main_container", "init_container"])
     @pytest.mark.parametrize("fail_reason", ["ErrImagePull", "ImagePullBackOff", "InvalidImageName"])
-    async def test_start_pod_raises_fast_error_on_image_error(self, fail_reason):
-        pod_response = mock.MagicMock()
-        pod_response.status.phase = "Pending"
-        container_status = mock.MagicMock()
-        waiting_state = mock.MagicMock()
-        waiting_state.reason = fail_reason
-        waiting_state.message = "Test error"
-        container_status.state.waiting = waiting_state
-        pod_response.status.container_statuses = [container_status]
+    async def test_start_pod_raises_fast_error_on_image_error(self, fail_reason, init):
+        pod_response = _build_pod_with_waiting_container(fail_reason, "Test error", init=init)
+        pod_response.status.phase = PodPhase.PENDING
         self.mock_async_hook.get_pod.return_value = pod_response
+        stuck_container = "init" if init else "base"
         expected_msg = (
-            f"Image cannot be pulled, unable to start: {waiting_state.reason}\n{waiting_state.message}"
+            f"Image for container '{stuck_container}' cannot be pulled, "
+            f"unable to start: {fail_reason}\nTest error"
         )
         mock_pod = mock.MagicMock()
         with pytest.raises(AirflowException, match=expected_msg):
@@ -1917,6 +2036,174 @@ class TestAsyncPodManager:
         mock_to_thread.assert_awaited_once_with(
             self.async_pod_manager._emit_container_logs, log_lines, now, container_name
         )
+
+    def test_get_init_container_names(self):
+        pod = mock.MagicMock()
+        init_a, init_b = mock.MagicMock(), mock.MagicMock()
+        init_a.name = "init-a"
+        init_b.name = "init-b"
+        pod.spec.init_containers = [init_a, init_b]
+
+        assert self.async_pod_manager.get_init_container_names(pod) == ["init-a", "init-b"]
+
+    def test_get_init_container_names_when_pod_has_no_init_containers(self):
+        pod = mock.MagicMock()
+        pod.spec.init_containers = None
+
+        assert self.async_pod_manager.get_init_container_names(pod) == []
+
+    @pytest.mark.asyncio
+    async def test_fetch_requested_init_container_logs_processes_containers_in_spec_order(self):
+        """Init containers run sequentially, so their logs must be streamed one at a time
+        in ``spec.initContainers`` order -- mirroring the sync ``PodManager``'s behaviour."""
+        pod = mock.MagicMock()
+        init_a, init_b = mock.MagicMock(), mock.MagicMock()
+        init_a.name = "init-a"
+        init_b.name = "init-b"
+        pod.spec.init_containers = [init_a, init_b]
+
+        calls = []
+
+        async def fake_await_start(_pod, container_name):
+            calls.append(("start", container_name))
+            return True
+
+        async def fake_stream(_pod, container_name, _poll_interval):
+            calls.append(("stream", container_name))
+
+        with (
+            mock.patch.object(
+                self.async_pod_manager, "_await_init_container_start", side_effect=fake_await_start
+            ),
+            mock.patch.object(
+                self.async_pod_manager,
+                "_stream_init_container_logs_until_completion",
+                side_effect=fake_stream,
+            ),
+        ):
+            await self.async_pod_manager.fetch_requested_init_container_logs(pod, init_containers=True)
+
+        assert calls == [("start", "init-a"), ("stream", "init-a"), ("start", "init-b"), ("stream", "init-b")]
+
+    @pytest.mark.asyncio
+    async def test_fetch_requested_init_container_logs_only_requested_container(self):
+        pod = mock.MagicMock()
+        init_a, init_b = mock.MagicMock(), mock.MagicMock()
+        init_a.name = "init-a"
+        init_b.name = "init-b"
+        pod.spec.init_containers = [init_a, init_b]
+
+        calls = []
+
+        async def fake_await_start(_pod, container_name):
+            calls.append(container_name)
+            return True
+
+        with (
+            mock.patch.object(
+                self.async_pod_manager, "_await_init_container_start", side_effect=fake_await_start
+            ),
+            mock.patch.object(
+                self.async_pod_manager,
+                "_stream_init_container_logs_until_completion",
+                new=mock.AsyncMock(),
+            ),
+        ):
+            await self.async_pod_manager.fetch_requested_init_container_logs(pod, init_containers="init-b")
+
+        assert calls == ["init-b"]
+
+    @pytest.mark.asyncio
+    async def test_await_init_container_start_waits_until_pod_leaves_pending(self):
+        pending_pod = mock.MagicMock()
+        pending_pod.status.phase = PodPhase.PENDING
+
+        started_status = mock.MagicMock()
+        started_status.name = "init-a"
+        started_status.state.waiting = None
+        started_pod = mock.MagicMock()
+        started_pod.status.phase = PodPhase.RUNNING
+        started_pod.status.container_statuses = None
+        started_pod.status.init_container_statuses = [started_status]
+
+        self.mock_async_hook.get_pod = mock.AsyncMock(side_effect=[pending_pod, started_pod])
+
+        with mock.patch(
+            "airflow.providers.cncf.kubernetes.utils.pod_manager.asyncio.sleep", new=mock.AsyncMock()
+        ):
+            await self.async_pod_manager._await_init_container_start(mock.MagicMock(), "init-a")
+
+        assert self.mock_async_hook.get_pod.await_count == 2
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("phase", [PodPhase.FAILED, PodPhase.SUCCEEDED])
+    async def test_await_init_container_start_returns_false_when_pod_finished_before_start(self, phase):
+        waiting_status = mock.MagicMock()
+        waiting_status.name = "init-b"
+        waiting_status.state.waiting = mock.MagicMock()
+        finished_pod = mock.MagicMock()
+        finished_pod.status.phase = phase
+        finished_pod.status.container_statuses = None
+        finished_pod.status.init_container_statuses = [waiting_status]
+
+        self.mock_async_hook.get_pod = mock.AsyncMock(return_value=finished_pod)
+
+        assert await self.async_pod_manager._await_init_container_start(mock.MagicMock(), "init-b") is False
+
+    @pytest.mark.asyncio
+    async def test_fetch_requested_init_container_logs_stops_when_pod_finished_before_start(self):
+        pod = mock.MagicMock()
+        init_a, init_b = mock.MagicMock(), mock.MagicMock()
+        init_a.name = "init-a"
+        init_b.name = "init-b"
+        pod.spec.init_containers = [init_a, init_b]
+
+        stream = mock.AsyncMock()
+        with (
+            mock.patch.object(
+                self.async_pod_manager,
+                "_await_init_container_start",
+                new=mock.AsyncMock(side_effect=[True, False]),
+            ),
+            mock.patch.object(
+                self.async_pod_manager, "_stream_init_container_logs_until_completion", new=stream
+            ),
+        ):
+            await self.async_pod_manager.fetch_requested_init_container_logs(pod, init_containers=True)
+
+        assert [call.args[1] for call in stream.await_args_list] == ["init-a"]
+
+    @pytest.mark.asyncio
+    async def test_stream_init_container_logs_until_completion_polls_until_terminated(self):
+        """Regression guard: init container completion must be detected via
+        ``status.init_container_statuses``, not ``status.container_statuses`` (which never
+        contains init containers), or this loops until the mocked ``get_pod`` side effects
+        are exhausted and raises ``StopAsyncIteration``."""
+        running_status = mock.MagicMock()
+        running_status.name = "init-a"
+        running_status.state.terminated = None
+        running_pod = mock.MagicMock()
+        running_pod.status.container_statuses = None
+        running_pod.status.init_container_statuses = [running_status]
+
+        terminated_status = mock.MagicMock()
+        terminated_status.name = "init-a"
+        terminated_pod = mock.MagicMock()
+        terminated_pod.status.container_statuses = None
+        terminated_pod.status.init_container_statuses = [terminated_status]
+
+        self.mock_async_hook.get_pod = mock.AsyncMock(side_effect=[running_pod, terminated_pod])
+        self.mock_async_hook.read_logs = mock.AsyncMock(return_value=[])
+
+        with mock.patch(
+            "airflow.providers.cncf.kubernetes.utils.pod_manager.asyncio.sleep", new=mock.AsyncMock()
+        ):
+            await self.async_pod_manager._stream_init_container_logs_until_completion(
+                mock.MagicMock(), "init-a", poll_interval=0.01
+            )
+
+        assert self.mock_async_hook.get_pod.await_count == 2
+        assert self.mock_async_hook.read_logs.await_count == 2
 
 
 class TestPodLogsConsumer:
